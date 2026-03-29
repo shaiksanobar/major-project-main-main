@@ -23,16 +23,20 @@ const faceapi = require('face-api.js');
 faceapi.env.monkeyPatch({ Canvas, Image, ImageData });
 
 const app = express();
-const upload = multer({ dest: path.join(__dirname, 'uploads/') });
+const UPLOAD_DIR = path.join(__dirname, 'uploads');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const upload = multer({ dest: UPLOAD_DIR });
 
 // ==================== CONFIGURATION ====================
 const CONTRACT_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
 const RPC_URL = 'http://127.0.0.1:8545'; // Hardhat local node
 const PRIVATE_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // Hardhat node admin account (0xf39...)
 
-// Import the full ABI from compiled artifact
-const IdentityArtifact = require('../identity-blockchain/artifacts/contracts/Identity.sol/Identity.json');
-const CONTRACT_ABI = IdentityArtifact.abi;
+const CONTRACT_ABI = [
+  'function adminRegisterIdentity(address user, string memory _hash)',
+  'function verifyIdentity(address user)',
+  'function getStatus(address user) view returns (bool)'
+];
 
 // ==================== STATE ====================
 let faceapi_loaded = false;
@@ -225,6 +229,34 @@ function rotateCanvas(sourceCanvas, degrees) {
   return rotatedCanvas;
 }
 
+function normalizeDescriptor(rawDescriptor) {
+  if (!rawDescriptor) {
+    throw new Error('Face descriptor is missing');
+  }
+
+  if (Array.isArray(rawDescriptor)) {
+    return rawDescriptor;
+  }
+
+  if (ArrayBuffer.isView(rawDescriptor)) {
+    return Array.from(rawDescriptor);
+  }
+
+  if (typeof rawDescriptor.dataSync === 'function') {
+    return Array.from(rawDescriptor.dataSync());
+  }
+
+  if (typeof rawDescriptor.data === 'function') {
+    throw new Error('Async tensor descriptors are not supported in this pipeline');
+  }
+
+  if (ArrayBuffer.isView(rawDescriptor.data)) {
+    return Array.from(rawDescriptor.data);
+  }
+
+  throw new Error('Unsupported face descriptor format');
+}
+
 async function detectFacesOnCanvas(canvas, options) {
   return await faceapi
     .detectAllFaces(canvas, options)
@@ -318,7 +350,7 @@ async function detectFaceDescriptor(filePath, label = 'image') {
       current.detection.score > best.detection.score ? current : best
     );
 
-    const descriptor = Array.from(bestDetection.descriptor.data);
+    const descriptor = normalizeDescriptor(bestDetection.descriptor);
     console.log(`✅ Face detected in ${label} - descriptor length: ${descriptor.length}`);
     console.log(`   Detection score: ${bestDetection.detection.score?.toFixed(4) || 'unknown'}`);
     console.log(`   Face box: ${bestDetection.detection.box.x?.toFixed(1)}, ${bestDetection.detection.box.y?.toFixed(1)}, ${bestDetection.detection.box.width?.toFixed(1)}, ${bestDetection.detection.box.height?.toFixed(1)}`);
@@ -352,6 +384,14 @@ async function getFaceDescriptor(filePath) {
  * Calculate Euclidean distance between two face descriptors
  */
 function calculateFaceDistance(descriptor1, descriptor2) {
+  if (!descriptor1 || !descriptor2) {
+    throw new Error('Face descriptors are required for comparison');
+  }
+
+  if (descriptor1.length !== descriptor2.length) {
+    throw new Error(`Descriptor length mismatch: ${descriptor1.length} vs ${descriptor2.length}`);
+  }
+
   let sum = 0;
   for (let i = 0; i < descriptor1.length; i++) {
     const diff = descriptor1[i] - descriptor2[i];
@@ -362,16 +402,15 @@ function calculateFaceDistance(descriptor1, descriptor2) {
 
 /**
  * Compare two face descriptors - returns true if same person
- * Distance threshold: 0.8 is standard for face-api.js (more lenient)
- * Lower threshold = more lenient matching
+ * Distance threshold around 0.6 is a safer default for face-api.js.
+ * Lower threshold = stricter matching.
  */
-function compareFaces(descriptor1, descriptor2, threshold = 0.85) {
+function compareFaces(descriptor1, descriptor2, threshold = 0.68) {
   const distance = calculateFaceDistance(descriptor1, descriptor2);
   console.log(`Face distance: ${distance.toFixed(4)} (threshold: ${threshold})`);
 
-  // Set soft thresholds with feedback: more lenient for real-world variance
   const match = distance < threshold;
-  const nearMatch = distance < 0.95 && distance >= threshold;
+  const nearMatch = distance < 0.78 && distance >= threshold;
 
   return {
     match,
@@ -450,6 +489,241 @@ function generateDID(userAddress, identityHash) {
   return did;
 }
 
+function normalizeText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function digitsOnly(value) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+function getDateVariants(dateValue) {
+  if (!dateValue) return [];
+
+  const raw = String(dateValue).trim();
+  const digits = digitsOnly(raw);
+  const variants = new Set([raw, digits]);
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+
+  if (match) {
+    const [, year, month, day] = match;
+    variants.add(`${day}/${month}/${year}`);
+    variants.add(`${day}-${month}-${year}`);
+    variants.add(`${month}/${day}/${year}`);
+    variants.add(`${month}-${day}-${year}`);
+    variants.add(`${day}${month}${year}`);
+    variants.add(`${month}${day}${year}`);
+    variants.add(`${year}${month}${day}`);
+  }
+
+  return Array.from(variants).filter(Boolean);
+}
+
+function findBestTokenCoverage(tokens, ocrText) {
+  if (!tokens.length) return 0;
+  const hits = tokens.filter(token => ocrText.includes(token)).length;
+  return hits / tokens.length;
+}
+
+function pickBestCandidate(candidates) {
+  return candidates
+    .filter(candidate => candidate && candidate.value)
+    .sort((a, b) => (b.score || 0) - (a.score || 0))[0] || null;
+}
+
+function extractLikelyDocumentFields(ocrData, documentType) {
+  const rawText = String(ocrData?.raw_text || '');
+  const lines = String(ocrData?.processed_lines?.join('\n') || rawText)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+
+  const normalizedDocType = normalizeText(documentType);
+  const upperText = rawText.toUpperCase();
+  const candidates = {
+    governmentId: [],
+    dateOfBirth: [],
+    fullName: []
+  };
+
+  const pushCandidate = (field, value, score) => {
+    if (!value) return;
+    candidates[field].push({ value: String(value).trim(), score });
+  };
+
+  const aadhaarMatches = rawText.match(/\b\d{4}\s?\d{4}\s?\d{4}\b/g) || [];
+  aadhaarMatches.forEach(value => pushCandidate('governmentId', value.replace(/\s+/g, ''), 95));
+
+  const panMatches = upperText.match(/\b[A-Z]{5}[0-9]{4}[A-Z]\b/g) || [];
+  panMatches.forEach(value => pushCandidate('governmentId', value, 95));
+
+  const passportMatches = upperText.match(/\b[A-PR-WY][1-9]\d{6}\b/g) || [];
+  passportMatches.forEach(value => pushCandidate('governmentId', value, 92));
+
+  const genericIdMatches = upperText.match(/\b[A-Z0-9]{8,18}\b/g) || [];
+  genericIdMatches.forEach(value => {
+    if (!/^(INDIA|REPUBLIC|GOVERNMENT|MALE|FEMALE|DOB|NAME)$/.test(value)) {
+      pushCandidate('governmentId', value, 55);
+    }
+  });
+
+  const dateMatches = rawText.match(/\b\d{2}[\/\-]\d{2}[\/\-]\d{4}\b|\b\d{4}[\/\-]\d{2}[\/\-]\d{2}\b/g) || [];
+  dateMatches.forEach(value => pushCandidate('dateOfBirth', value, 85));
+
+  lines.forEach((line, index) => {
+    const upperLine = line.toUpperCase();
+    const nextLine = lines[index + 1] || '';
+
+    if (/DOB|DATE OF BIRTH|BIRTH/i.test(line)) {
+      const match = line.match(/\d{2}[\/\-]\d{2}[\/\-]\d{4}|\d{4}[\/\-]\d{2}[\/\-]\d{2}/);
+      if (match) pushCandidate('dateOfBirth', match[0], 98);
+      else if (nextLine) pushCandidate('dateOfBirth', nextLine, 70);
+    }
+
+    if (/NAME/i.test(line)) {
+      const afterLabel = line.split(/name/i)[1]?.replace(/[:\-]/g, ' ').trim();
+      if (afterLabel) pushCandidate('fullName', afterLabel, 90);
+      else if (nextLine) pushCandidate('fullName', nextLine, 72);
+    }
+
+    if (/AADHAAR|Aadhaar/i.test(normalizedDocType) || /GOVERNMENT OF INDIA|UNIQUE IDENTIFICATION/i.test(upperText)) {
+      if (/^\d{4}\s\d{4}\s\d{4}$/.test(line)) {
+        pushCandidate('governmentId', line.replace(/\s+/g, ''), 99);
+      }
+    }
+
+    if (/PAN/i.test(normalizedDocType) || /INCOME TAX|PERMANENT ACCOUNT NUMBER/i.test(upperText)) {
+      const match = upperLine.match(/\b[A-Z]{5}[0-9]{4}[A-Z]\b/);
+      if (match) pushCandidate('governmentId', match[0], 99);
+    }
+
+    if (/PASSPORT/i.test(normalizedDocType) || /PASSPORT/i.test(upperText)) {
+      const match = upperLine.match(/\b[A-PR-WY][1-9]\d{6}\b/);
+      if (match) pushCandidate('governmentId', match[0], 99);
+    }
+
+    if (/^[A-Z][A-Z\s]{4,}$/.test(upperLine) && !/(GOVERNMENT|INDIA|REPUBLIC|DOB|BIRTH|MALE|FEMALE|ADDRESS|PASSPORT|INCOME TAX)/.test(upperLine)) {
+      pushCandidate('fullName', line, 60);
+    }
+  });
+
+  return {
+    governmentId: pickBestCandidate(candidates.governmentId),
+    dateOfBirth: pickBestCandidate(candidates.dateOfBirth),
+    fullName: pickBestCandidate(candidates.fullName),
+    candidates
+  };
+}
+
+function matchEnteredIdentity(ocrData, enteredData) {
+  const rawText = String(ocrData?.raw_text || '');
+  const normalizedOcrText = normalizeText(rawText);
+  const compactOcrDigits = digitsOnly(rawText);
+  const extractedFields = extractLikelyDocumentFields(ocrData, enteredData?.documentType);
+
+  const normalizedName = normalizeText(enteredData?.fullName);
+  const nameTokens = normalizedName.split(' ').filter(token => token.length >= 2);
+  const nameCoverage = findBestTokenCoverage(nameTokens, normalizedOcrText);
+  const extractedName = normalizeText(extractedFields.fullName?.value);
+  const extractedNameCoverage = extractedName
+    ? findBestTokenCoverage(nameTokens, extractedName)
+    : 0;
+  const bestNameCoverage = Math.max(nameCoverage, extractedNameCoverage);
+
+  const dobVariants = getDateVariants(enteredData?.dateOfBirth);
+  const dobMatched = dobVariants.some(variant => {
+    const normalizedVariant = normalizeText(variant);
+    const digitVariant = digitsOnly(variant);
+    return (
+      (normalizedVariant && normalizedOcrText.includes(normalizedVariant)) ||
+      (digitVariant && compactOcrDigits.includes(digitVariant)) ||
+      (extractedFields.dateOfBirth?.value && digitsOnly(extractedFields.dateOfBirth.value).includes(digitVariant))
+    );
+  });
+
+  const governmentIdRaw = String(enteredData?.governmentId || '').trim().toUpperCase();
+  const governmentIdDigits = digitsOnly(governmentIdRaw);
+  const extractedGovernmentId = String(extractedFields.governmentId?.value || '').trim().toUpperCase();
+  const governmentIdMatched =
+    (governmentIdDigits.length >= 4 && (
+      compactOcrDigits.includes(governmentIdDigits) ||
+      digitsOnly(extractedGovernmentId).includes(governmentIdDigits)
+    )) ||
+    (!!governmentIdRaw && extractedGovernmentId === governmentIdRaw);
+
+  const matchedFields = [];
+  const missingFields = [];
+  const mismatchReasons = [];
+
+  if (bestNameCoverage >= 0.6) matchedFields.push('fullName');
+  else if (enteredData?.fullName) {
+    missingFields.push('fullName');
+    mismatchReasons.push('Full name entered by the user was not confidently found on the ID');
+  }
+
+  if (dobMatched) matchedFields.push('dateOfBirth');
+  else if (enteredData?.dateOfBirth) {
+    missingFields.push('dateOfBirth');
+    mismatchReasons.push('Date of birth did not match the OCR text extracted from the ID');
+  }
+
+  if (governmentIdMatched) matchedFields.push('governmentId');
+  else if (enteredData?.governmentId) {
+    missingFields.push('governmentId');
+    mismatchReasons.push('Government ID number did not match the OCR text extracted from the ID');
+  }
+
+  const confidenceScore = Math.round(
+    (Math.min(bestNameCoverage, 1) * 40) + (dobMatched ? 30 : 0) + (governmentIdMatched ? 30 : 0)
+  );
+
+  return {
+    entered: {
+      fullName: enteredData?.fullName || '',
+      dateOfBirth: enteredData?.dateOfBirth || '',
+      governmentId: enteredData?.governmentId || '',
+      documentType: enteredData?.documentType || ''
+    },
+    matched: matchedFields.length === 3,
+    matchedFields,
+    missingFields,
+    mismatchReasons,
+    confidenceScore,
+    extracted: {
+      fullName: extractedFields.fullName?.value || '',
+      dateOfBirth: extractedFields.dateOfBirth?.value || '',
+      governmentId: extractedFields.governmentId?.value || ''
+    },
+    details: {
+      fullName: {
+        matched: bestNameCoverage >= 0.6,
+        tokenCoverage: Number(bestNameCoverage.toFixed(2))
+      },
+      dateOfBirth: {
+        matched: dobMatched,
+        checkedVariants: dobVariants.slice(0, 8)
+      },
+      governmentId: {
+        matched: governmentIdMatched,
+        digitsLength: governmentIdDigits.length
+      }
+    }
+  };
+}
+
+function getBiometricConfidence(faceDistance, facesMatch) {
+  if (!Number.isFinite(faceDistance)) {
+    return 0;
+  }
+
+  const score = Math.max(0, Math.min(100, Math.round((1 - faceDistance / 0.68) * 100)));
+  return facesMatch ? score : Math.min(score, 35);
+}
+
 /**
  * Calculate trust/confidence score (0-100) based on verification results
  * Scoring:
@@ -461,52 +735,35 @@ function generateDID(userAddress, identityHash) {
  * - Face match is mandatory for "Highly Trusted" status
  */
 function calculateTrustScore(verificationResults) {
-  console.log('🔍 DEBUG: calculateTrustScore called with:', JSON.stringify(verificationResults, null, 2));
+  const biometricScore = verificationResults.facePhase.biometric_confidence ?? 0;
+  const identityScore = verificationResults.ocrPhase.identity_match?.confidenceScore ?? 0;
+  const ocrQualityScore = Math.min(
+    100,
+    Math.round(((verificationResults.ocrPhase.extracted_text_length || 0) / 150) * 100)
+  );
+  const blockchainScore =
+    verificationResults.blockchainPhase.verified && verificationResults.blockchainPhase.verified !== 'Failed'
+      ? 100
+      : verificationResults.blockchainPhase.registered && verificationResults.blockchainPhase.registered !== 'Failed'
+        ? 60
+        : 0;
 
-  let score = 20; // Conservative base score
-  console.log(`📊 Starting score: ${score}`);
+  let score = Math.round(
+    (biometricScore * 0.5) +
+    (identityScore * 0.3) +
+    (ocrQualityScore * 0.1) +
+    (blockchainScore * 0.1)
+  );
 
-  // Face detection/match is required for high trust
-  if (verificationResults.facePhase.faces_detected && verificationResults.facePhase.faces_match) {
-    score += 40;
-    console.log(`✅ Face bonus applied: score now ${score}`);
-  } else {
-    console.log(`❌ Face check failed: detected=${verificationResults.facePhase.faces_detected}, match=${verificationResults.facePhase.faces_match}`);
-  }
-
-  // OCR quality bonus
-  if (verificationResults.ocrPhase.extracted_text_length > 100) {
-    score += 15;
-  }
-
-  // Blockchain registration bonus
-  if (verificationResults.blockchainPhase.registered &&
-      verificationResults.blockchainPhase.registered !== 'Failed') {
-    score += 10;
-  }
-
-  // Blockchain verification bonus
-  if (verificationResults.blockchainPhase.verified &&
-      verificationResults.blockchainPhase.verified !== 'Failed') {
-    score += 5;
-  }
-
-  // CRITICAL: If face was not matched, apply strict penalty (critical check)
   if (!verificationResults.facePhase.faces_match) {
-    score = Math.min(score, 30);
-    console.log(`🔒 Face mismatch penalty applied: score capped at ${score}`);
+    score = Math.min(score, 35);
   }
 
-  // CRITICAL: If no face is detected at all, harsher penalty
-  if (!verificationResults.facePhase.faces_detected) {
-    score = Math.min(score, 20);
-    console.log(`🔒 No face detection penalty applied: score capped at ${score}`);
+  if (!verificationResults.ocrPhase.identity_match?.matched) {
+    score = Math.min(score, 65);
   }
 
-  // Ensure score stays within 0-100 range
-  const finalScore = Math.min(Math.max(Math.round(score), 0), 100);
-  console.log(`📊 Final trust score calculation: ${finalScore}/100`);
-  return finalScore;
+  return Math.max(0, Math.min(100, score));
 }
 
 /**
@@ -522,7 +779,7 @@ function getTrustLevel(score) {
  * AI Fraud Detection - Analyze OCR text for suspicious patterns
  * Returns fraud risk assessment
  */
-function analyzeFraudRisk(ocrText, faceMatch, ocrLength) {
+function analyzeFraudRisk(ocrText, faceMatch, ocrLength, identityMatch = null, biometricConfidence = 0) {
   let riskScore = 0;
   const fraudIndicators = [];
 
@@ -554,6 +811,21 @@ function analyzeFraudRisk(ocrText, faceMatch, ocrLength) {
   if (!faceMatch) {
     riskScore += 40;
     fraudIndicators.push('CRITICAL: Face mismatch between ID and selfie');
+  }
+
+  if (identityMatch && !identityMatch.matched) {
+    riskScore += 30;
+    fraudIndicators.push(`Entered details do not fully match the ID text: ${identityMatch.missingFields.join(', ')}`);
+  }
+
+  if (identityMatch && identityMatch.details?.governmentId && !identityMatch.details.governmentId.matched) {
+    riskScore += 15;
+    fraudIndicators.push('Government ID number typed by the user was not found in OCR text');
+  }
+
+  if (biometricConfidence > 0 && biometricConfidence < 50) {
+    riskScore += 15;
+    fraudIndicators.push('Biometric similarity is weak even though a face was detected');
   }
 
   // Check 5: Repetitive or suspicious patterns
@@ -750,12 +1022,29 @@ app.post('/verify', upload.fields([
   console.log('\n🔍 [REQUEST] Verification endpoint called');
   console.log(`   Files received: id=${!!req.files?.id}, selfie=${!!req.files?.selfie}`);
   console.log(`   Address: ${req.body.address}`);
+  const enteredIdentity = {
+    fullName: String(req.body.fullName || '').trim(),
+    dateOfBirth: String(req.body.dateOfBirth || '').trim(),
+    governmentId: String(req.body.governmentId || '').trim(),
+    documentType: String(req.body.documentType || '').trim()
+  };
   
-  const userAddress = req.body.address || ethers.getAddress('0x1234567890123456789012345678901234567890');
+  let userAddress;
+  try {
+    userAddress = req.body.address
+      ? ethers.getAddress(req.body.address)
+      : ethers.getAddress('0x1234567890123456789012345678901234567890');
+  } catch {
+    return res.status(400).json({
+      success: false,
+      message: 'A valid wallet address is required'
+    });
+  }
   
   try {
     console.log('\n========== VERIFICATION STARTED ==========');
     console.log(`User: ${userAddress}`);
+    console.log(`Entered identity fields present: name=${!!enteredIdentity.fullName}, dob=${!!enteredIdentity.dateOfBirth}, id=${!!enteredIdentity.governmentId}`);
 
     // ===== STEP 1: Validate files =====
     if (!req.files || !req.files.id || !req.files.selfie) {
@@ -810,7 +1099,7 @@ app.post('/verify', upload.fields([
     let selfieDetectionHistory = [];
     let faceDistance = null;
     let facesMatch = false;
-    let faceMatchDetails = { match: false, nearMatch: false, distance: null, threshold: 0.65, state: 'UNKNOWN' };
+    let faceMatchDetails = { match: false, nearMatch: false, distance: null, threshold: 0.68, state: 'UNKNOWN' };
 
     // Detect face in ID
     try {
@@ -847,7 +1136,7 @@ app.post('/verify', upload.fields([
         const faceMatchResult = compareFaces(idDescriptor, selfieDescriptor);
         faceDistance = faceMatchResult.distance;
         const nearMatch = faceMatchResult.nearMatch;
-        facesMatch = faceMatchResult.match || nearMatch; // treat near-match as acceptable for real cases
+        facesMatch = faceMatchResult.match;
 
         console.log(`Face comparison: ${facesMatch ? '✅ MATCH' : '❌ NO MATCH'}${nearMatch ? ' (NEAR)' : ''}`);
         console.log(`Face distance: ${faceDistance?.toFixed(4) || 'null'}`);
@@ -880,6 +1169,14 @@ app.post('/verify', upload.fields([
       console.log('✅ Face detected and matched successfully.');
     }
 
+    // ===== STEP 4B: Match entered information with OCR text =====
+    console.log('\n--- Phase 3B: Identity Field Matching ---');
+    const identityMatch = matchEnteredIdentity(ocrData, enteredIdentity);
+    console.log(`Identity field match: ${identityMatch.matched ? 'MATCH' : 'PARTIAL/FAILED'}`);
+    console.log(`Matched fields: ${identityMatch.matchedFields.join(', ') || 'none'}`);
+    console.log(`Missing fields: ${identityMatch.missingFields.join(', ') || 'none'}`);
+    const verificationEligible = facePhaseMatched && identityMatch.matched;
+
     // ===== STEP 5: Generate identity hash =====
     console.log('\n--- Phase 4: Identity Hash Generation ---');
     const identityHash = generateIdentityHash(ocrData);
@@ -890,7 +1187,7 @@ app.post('/verify', upload.fields([
     let registerTx = null;
     let registerError = null;
 
-    if (facePhaseMatched) {
+    if (verificationEligible) {
       try {
         registerTx = await registerOnBlockchain(userAddress, identityHash);
         console.log('✅ Registered on blockchain');
@@ -899,7 +1196,7 @@ app.post('/verify', upload.fields([
         console.error('Blockchain registration failed:', registerError);
       }
     } else {
-      registerError = 'Skipped due to face verification failure';
+      registerError = 'Skipped because biometric or identity-field verification failed';
       console.warn('⚠️ Skipping blockchain registration due to face verification restrictions');
     }
 
@@ -908,7 +1205,7 @@ app.post('/verify', upload.fields([
     let verifyTx = null;
     let verifyError = null;
 
-    if (facePhaseMatched && registerTx) {
+    if (verificationEligible && registerTx) {
       try {
         verifyTx = await verifyOnBlockchain(userAddress);
         console.log('✅ Verified on blockchain');
@@ -917,7 +1214,7 @@ app.post('/verify', upload.fields([
         console.error('Blockchain verification failed:', verifyError);
       }
     } else {
-      verifyError = 'Skipped due to face verification failure or registration failure';
+      verifyError = 'Skipped because biometric or identity-field verification failed, or registration failed';
       console.warn('⚠️ Skipping blockchain verification due to face/registration failure');
     }
 
@@ -932,7 +1229,14 @@ app.post('/verify', upload.fields([
     });
 
     // ===== Build verification results object =====
-    const fraudAnalysis = analyzeFraudRisk(ocrData.raw_text, facesMatch, ocrData.doc_length);
+    const biometricConfidence = getBiometricConfidence(faceDistance, facesMatch);
+    const fraudAnalysis = analyzeFraudRisk(
+      ocrData.raw_text,
+      facesMatch,
+      ocrData.doc_length,
+      identityMatch,
+      biometricConfidence
+    );
 
     console.log('🔍 DEBUG: Building verification results...');
     console.log(`   idFaceDetected: ${idFaceDetected}`);
@@ -945,14 +1249,16 @@ app.post('/verify', upload.fields([
         success: ocrData.doc_length > 50,
         extracted_text_length: ocrData.doc_length,
         lines_processed: ocrData.processed_lines.length,
-        extracted_text: ocrData.raw_text.substring(0, 500)
+        extracted_text: ocrData.raw_text.substring(0, 500),
+        identity_match: identityMatch
       },
       facePhase: {
         id_faces_count: idFaceDetected ? 1 : 0,
         selfie_faces_count: selfieFaceDetected ? 1 : 0,
-        faces_detected: idFaceDetected || selfieFaceDetected,
+        faces_detected: idFaceDetected && selfieFaceDetected,
         faces_match: facesMatch,
         match_distance: faceDistance ? parseFloat(faceDistance.toFixed(4)) : null,
+        biometric_confidence: biometricConfidence,
         match_details: faceMatchDetails,
         id_detection_history: idDetectionHistory,
         selfie_detection_history: selfieDetectionHistory
@@ -979,13 +1285,13 @@ app.post('/verify', upload.fields([
     console.log('\n========== VERIFICATION SUCCESSFUL ==========\n');
 
     // Prepare final response
-    const verificationGeoStatus = facePhaseMatched ? 'SUCCESS' : 'FAILED';
+    const verificationGeoStatus = verificationEligible ? 'SUCCESS' : 'FAILED';
 
     const finalResponse = {
-      success: facePhaseMatched,
-      message: facePhaseMatched
+      success: verificationEligible,
+      message: verificationEligible
         ? "✅ Identity verified and recorded on blockchain!"
-        : "❌ Identity verification failed due to face detection/match issue. Please retry with clear ID/selfie images.",
+        : "❌ Identity verification failed because the biometric match or entered identity details did not match the ID.",
       details: {
         userAddress,
         identityHash,

@@ -1,13 +1,12 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import './App.css'
 
-// Verification results display component
 function VerificationResults({ data }) {
   if (!data) return null
 
   const { trustScore, ocrPhase, facePhase, blockchainPhase, fraudDetection, decentralizedIdentifier } = data
+  const identityMatch = ocrPhase?.identity_match
 
-  // Force trust score lower on mismatch/no-face to avoid stale 80 anomaly
   let computedScore = trustScore?.score ?? 0
   if (!facePhase?.faces_detected) {
     computedScore = Math.min(computedScore, 20)
@@ -15,27 +14,27 @@ function VerificationResults({ data }) {
     computedScore = Math.min(computedScore, 30)
   }
 
-  // Trust score progress ring
   const circumference = 2 * Math.PI * 45
   const strokeDashoffset = circumference - (computedScore || 0) / 100 * circumference
-  
+
   const getTrustColor = (score) => {
     if (score >= 80) return '#10b981'
     if (score >= 50) return '#f59e0b'
     return '#ef4444'
   }
 
-  const getTrustLevel = (score) => {
+  const getTrustLabel = () => {
+    if (!facePhase?.faces_detected) return 'FAILED - NO FACE DETECTED'
     if (!facePhase?.faces_match) return 'FAILED - FACE MISMATCH'
+    if (!identityMatch?.matched) return 'FAILED - ID DETAILS MISMATCH'
     if (fraudDetection?.isSuspicious) return 'SUSPICIOUS'
-    if (score >= 80) return 'HIGHLY TRUSTED'
-    if (score >= 50) return 'MODERATE RISK'
+    if (computedScore >= 80) return 'HIGHLY TRUSTED'
+    if (computedScore >= 50) return 'MODERATE RISK'
     return 'HIGH RISK'
   }
 
   return (
     <div className="verification-results">
-      {/* Trust Score Circle */}
       <div className="results-header">
         <div className="trust-circle">
           <svg width="140" height="140" className="progress-ring-lg">
@@ -46,7 +45,7 @@ function VerificationResults({ data }) {
               r="55"
               className="progress-ring-lg"
               style={{
-                strokeDashoffset: strokeDashoffset,
+                strokeDashoffset,
                 stroke: getTrustColor(computedScore),
               }}
               strokeDasharray={circumference}
@@ -55,62 +54,81 @@ function VerificationResults({ data }) {
               {(facePhase?.faces_match || facePhase?.faces_detected) ? computedScore : '--'}
             </text>
           </svg>
-          <div className="trust-label">
-            { !facePhase?.faces_detected ? 'FAILED - NO FACE DETECTED' : !facePhase?.faces_match ? 'FAILED - FACE MISMATCH' : getTrustLevel(computedScore) }
-          </div>
+          <div className="trust-label">{getTrustLabel()}</div>
         </div>
-        <h1>Verification Complete</h1>
-        <p>Your Identity Has Been Successfully Verified!</p>
+        <h1>{data?.trustScore?.score >= 50 && identityMatch?.matched && facePhase?.faces_match ? 'Verification Complete' : 'Verification Review Needed'}</h1>
+        <p>
+          {identityMatch?.matched && facePhase?.faces_match
+            ? 'Your identity has been successfully verified.'
+            : 'The biometric match or ID details need further review.'}
+        </p>
       </div>
 
-      {/* Results Grid */}
       <div className="results-grid">
-        {/* Blockchain Verified */}
         <div className="result-card">
-          <div className="result-icon success">✓</div>
+          <div className={`result-icon ${blockchainPhase?.verified && blockchainPhase.verified !== 'Failed' ? 'success' : 'warning'}`}>
+            {blockchainPhase?.verified && blockchainPhase.verified !== 'Failed' ? 'OK' : '!'}
+          </div>
           <h3>Blockchain Verified</h3>
-          <p>Data Secured on Blockchain</p>
+          <p>{blockchainPhase?.verified && blockchainPhase.verified !== 'Failed' ? 'Data secured on blockchain' : 'Blockchain step skipped or failed'}</p>
           {blockchainPhase?.verified && blockchainPhase.verified !== 'Failed' && (
             <div className="tx-hash">TX: {blockchainPhase.verified.substring(0, 12)}...</div>
           )}
         </div>
 
-        {/* AI Fraud Detection */}
         <div className="result-card">
           <div className={`result-icon ${fraudDetection?.isSuspicious ? 'warning' : 'success'}`}>
-            {fraudDetection?.isSuspicious ? '⚠' : '✓'}
+            {fraudDetection?.isSuspicious ? '!' : 'OK'}
           </div>
           <h3>AI Fraud Detection</h3>
-          <p>{fraudDetection?.isSuspicious ? 'Suspicious Activity Detected' : 'No Fraudulent Activity Detected'}</p>
-          <div className="risk-badge" style={{backgroundColor: fraudDetection?.fraudRiskScore > 50 ? '#ef4444' : '#10b981'}}>
-            Risk: {fraudDetection?.fraudRiskScore}%
+          <p>{fraudDetection?.isSuspicious ? 'Suspicious activity detected' : 'No strong fraud indicators detected'}</p>
+          <div className="risk-badge" style={{ backgroundColor: fraudDetection?.fraudRiskScore > 50 ? '#ef4444' : '#10b981' }}>
+            Risk: {fraudDetection?.fraudRiskScore ?? 0}%
           </div>
         </div>
 
-        {/* Biometric Match */}
         <div className="result-card">
           <div className={`result-icon ${facePhase?.faces_match ? 'success' : 'warning'}`}>
-            {facePhase?.faces_match ? '✓' : '⚠'}
+            {facePhase?.faces_match ? 'OK' : '!'}
           </div>
           <h3>Biometric Match</h3>
-          <p>Biometric Data Verified</p>
+          <p>Biometric confidence: {facePhase?.biometric_confidence ?? 0}%</p>
           <div className="match-status">
-            {facePhase?.faces_match ? 'Faces Match ✓' : 'No Match ✗'}
+            {facePhase?.faces_match ? `Match distance ${facePhase?.match_distance}` : `No match (${facePhase?.match_distance ?? 'n/a'})`}
           </div>
         </div>
 
-        {/* ID Document Verified */}
         <div className="result-card">
-          <div className="result-icon success">✓</div>
+          <div className={`result-icon ${identityMatch?.matched ? 'success' : 'warning'}`}>
+            {identityMatch?.matched ? 'OK' : '!'}
+          </div>
           <h3>ID Document Verified</h3>
-          <p>Document Authenticated</p>
+          <p>{identityMatch?.matched ? 'Entered details matched the ID' : 'Identity details need review'}</p>
           <div className="doc-info">
-            {ocrPhase?.extracted_text_length > 50 ? 'Text Extracted ✓' : 'Limited Text'}
+            {ocrPhase?.extracted_text_length > 50 ? 'OCR text extracted' : 'Limited OCR text'}
           </div>
         </div>
       </div>
 
-      {/* DID Section */}
+      {identityMatch && (
+        <div className="did-section">
+          <h3>Identity Match Details</h3>
+          <p>Matched fields: {identityMatch.matchedFields?.length ? identityMatch.matchedFields.join(', ') : 'none'}</p>
+          {identityMatch.mismatchReasons?.length > 0 && (
+            <ul className="fraud-alerts">
+              {identityMatch.mismatchReasons.map((reason, index) => (
+                <li key={index}>{reason}</li>
+              ))}
+            </ul>
+          )}
+          {(identityMatch.extracted?.fullName || identityMatch.extracted?.dateOfBirth || identityMatch.extracted?.governmentId) && (
+            <div className="details-panel">
+              <pre>{JSON.stringify(identityMatch.extracted, null, 2)}</pre>
+            </div>
+          )}
+        </div>
+      )}
+
       {decentralizedIdentifier?.did && (
         <div className="did-section">
           <h3>Decentralized Identifier (DID)</h3>
@@ -119,7 +137,6 @@ function VerificationResults({ data }) {
         </div>
       )}
 
-      {/* Footer */}
       <div className="results-footer">
         <p className="timestamp">{new Date().toLocaleString()}</p>
       </div>
@@ -127,18 +144,24 @@ function VerificationResults({ data }) {
   )
 }
 
-// Main App Component
 export default function App() {
-  const [step, setStep] = useState('landing') // 'landing', 'learn-more', 'questions', 'upload', 'verifying', 'complete', 'error'
+  const [step, setStep] = useState('landing')
   const [formData, setFormData] = useState({
     fullName: '',
     dateOfBirth: '',
     governmentId: '',
-    documentType: 'National ID'
+    documentType: 'Aadhaar'
   })
+  const [idFile, setIdFile] = useState(null)
+  const [selfieFile, setSelfieFile] = useState(null)
+  const [walletAddress, setWalletAddress] = useState(null)
+  const [verificationData, setVerificationData] = useState(null)
+  const [showDetails, setShowDetails] = useState(false)
+  const [errorMessage, setErrorMessage] = useState('')
+  const [verificationProgress, setVerificationProgress] = useState('Initializing...')
 
   const pageHeaders = {
-    landing: 'Welcome to Identity Guardian',
+    landing: 'Welcome to Decentralized Digital Identity Verification',
     'learn-more': 'Learn About Secure Identity Verification',
     questions: 'Your Personal Information',
     upload: 'Document and Selfie Upload',
@@ -148,20 +171,11 @@ export default function App() {
   }
 
   const currentHeader = pageHeaders[step] || 'Identity Verification'
-  const [idFile, setIdFile] = useState(null)
-  const [selfieFile, setSelfieFile] = useState(null)
-  const [walletAddress, setWalletAddress] = useState(null)
-  const [verificationData, setVerificationData] = useState(null)
-  const [showDetails, setShowDetails] = useState(false)
-  const [errorMessage, setErrorMessage] = useState('')
-  const [verificationProgress, setVerificationProgress] = useState('Initializing...')
 
-  // Connect wallet on load
   useEffect(() => {
     connectWallet()
   }, [])
 
-  // Connect to MetaMask
   const connectWallet = async () => {
     try {
       if (!window.ethereum) {
@@ -171,8 +185,7 @@ export default function App() {
 
       const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' })
       setWalletAddress(accounts[0])
-      
-      // Switch to Hardhat Local network
+
       try {
         await window.ethereum.request({
           method: 'wallet_switchEthereumChain',
@@ -180,7 +193,6 @@ export default function App() {
         })
       } catch (err) {
         if (err.code === 4902) {
-          // Network not added, add it
           await window.ethereum.request({
             method: 'wallet_addEthereumChain',
             params: [{
@@ -197,12 +209,10 @@ export default function App() {
     }
   }
 
-  // Handle form input
   const handleFormChange = (field, value) => {
     setFormData(prev => ({ ...prev, [field]: value }))
   }
 
-  // Proceed to upload step
   const handleNextClick = () => {
     if (!formData.fullName || !formData.dateOfBirth || !formData.governmentId) {
       setErrorMessage('Please fill in all fields')
@@ -212,16 +222,9 @@ export default function App() {
     setErrorMessage('')
   }
 
-  // Handle file uploads
-  const handleIdUpload = (e) => {
-    setIdFile(e.target.files[0])
-  }
+  const handleIdUpload = (e) => setIdFile(e.target.files[0])
+  const handleSelfieUpload = (e) => setSelfieFile(e.target.files[0])
 
-  const handleSelfieUpload = (e) => {
-    setSelfieFile(e.target.files[0])
-  }
-
-  // Submit verification
   const handleVerify = async () => {
     if (!idFile || !selfieFile) {
       setErrorMessage('Please upload both ID and selfie')
@@ -242,46 +245,45 @@ export default function App() {
       formDataPayload.append('id', idFile)
       formDataPayload.append('selfie', selfieFile)
       formDataPayload.append('address', walletAddress)
+      formDataPayload.append('fullName', formData.fullName)
+      formDataPayload.append('dateOfBirth', formData.dateOfBirth)
+      formDataPayload.append('governmentId', formData.governmentId)
+      formDataPayload.append('documentType', formData.documentType)
 
-      console.log('🚀 Starting verification...')
-      setVerificationProgress('📊 Processing with AI...')
+      setVerificationProgress('Processing with AI...')
 
       const abortController = new AbortController()
-      const timeoutId = setTimeout(() => abortController.abort(), 300000) // 5 min timeout
+      const timeoutId = setTimeout(() => abortController.abort(), 300000)
 
-      console.log('📤 Sending files to backend...')
       const response = await fetch('http://localhost:5000/verify', {
         method: 'POST',
         body: formDataPayload,
         signal: abortController.signal,
         headers: {
-          'Accept': 'application/json'
+          Accept: 'application/json'
         }
       })
 
       clearTimeout(timeoutId)
-      
-      setVerificationProgress('⚙️ Finalizing...')
-      console.log('🔗 Response received:', response.status)
+      setVerificationProgress('Finalizing...')
 
       if (!response.ok) {
         throw new Error(`Server error: ${response.status}`)
       }
 
       const data = await response.json()
-      console.log('📊 Response data:', data)
 
       if (data.success) {
         setVerificationData(data.details)
         setStep('complete')
-        console.log('✅ Verification successful!')
       } else {
+        setVerificationData(data.details || null)
         setErrorMessage(data.message || 'Verification failed')
         setStep('error')
       }
     } catch (err) {
-      console.error('❌ Verification error:', err)
-      
+      console.error('Verification error:', err)
+
       if (err.name === 'AbortError') {
         setErrorMessage('Verification timed out (5 minutes). Please try again.')
       } else if (err instanceof SyntaxError) {
@@ -293,10 +295,9 @@ export default function App() {
     }
   }
 
-  // Restart verification
   const handleRestart = () => {
     setStep('questions')
-    setFormData({ fullName: '', dateOfBirth: '', governmentId: '', documentType: 'National ID' })
+    setFormData({ fullName: '', dateOfBirth: '', governmentId: '', documentType: 'Aadhaar' })
     setIdFile(null)
     setSelfieFile(null)
     setVerificationData(null)
@@ -305,12 +306,11 @@ export default function App() {
 
   return (
     <div className="app-container">
-      {/* Header */}
       <header className="app-header">
         <div className="header-content">
           <div className="logo">
-            <span className="logo-icon">🛡️</span>
-            <h1>Identity Guardian</h1>
+            <span className="logo-icon">ID</span>
+            <h1>Decentralized Identity Verification</h1>
           </div>
           <div className="header-info">
             {walletAddress && <div className="wallet-badge">Connected: {walletAddress.substring(0, 12)}...</div>}
@@ -321,13 +321,12 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="app-main">
         {step === 'landing' && (
           <div className="step-container landing-step">
             <div className="hero-box">
-              <h1>Decentralized Digital Identity Verification</h1>
-              <p>Secure, private, and reliable identity verification using Blockchain and AI-powered fraud detection.</p>
+              <h1>Decentralized Digital Identity Verification Using Blockchain and AI-Powered Fraud Detection</h1>
+              <p>Secure, private, and reliable identity verification powered by blockchain records and AI-assisted fraud analysis.</p>
               <div className="hero-actions">
                 <button className="btn-primary" onClick={() => setStep('questions')}>Get Started</button>
                 <button className="btn-secondary" onClick={() => setStep('learn-more')}>Learn More</button>
@@ -336,7 +335,7 @@ export default function App() {
             <div className="benefits-grid">
               <div className="benefit-card">
                 <h3>Blockchain Security</h3>
-                <p>Immutable & transparent record keeping</p>
+                <p>Immutable and transparent record keeping</p>
               </div>
               <div className="benefit-card">
                 <h3>AI Fraud Detection</h3>
@@ -360,54 +359,22 @@ export default function App() {
                 <div className="step-card">
                   <div className="step-number">1</div>
                   <h3>Connect Wallet</h3>
-                  <p>Link your MetaMask wallet to securely store your verification data on the blockchain.</p>
+                  <p>Link your MetaMask wallet to securely store verification data on-chain.</p>
                 </div>
-
                 <div className="step-card">
                   <div className="step-number">2</div>
                   <h3>Upload Documents</h3>
-                  <p>Provide your government-issued ID and take a selfie for biometric verification.</p>
+                  <p>Provide your ID and a selfie for biometric verification.</p>
                 </div>
-
                 <div className="step-card">
                   <div className="step-number">3</div>
                   <h3>AI Analysis</h3>
-                  <p>Our AI extracts text from your ID and compares your face with the document photo.</p>
+                  <p>The backend extracts fields from your ID and compares biometrics.</p>
                 </div>
-
                 <div className="step-card">
                   <div className="step-number">4</div>
                   <h3>Blockchain Storage</h3>
-                  <p>Verification results are permanently recorded on Ethereum for trust and transparency.</p>
-                </div>
-              </div>
-
-              <div className="features-section">
-                <h2>Key Features</h2>
-                <div className="features-grid">
-                  <div className="feature-item">
-                    <div className="feature-icon">🔒</div>
-                    <h4>Privacy First</h4>
-                    <p>Your data is encrypted and you control access to your identity information.</p>
-                  </div>
-
-                  <div className="feature-item">
-                    <div className="feature-icon">🤖</div>
-                    <h4>AI-Powered</h4>
-                    <p>Advanced machine learning ensures accurate face matching and fraud detection.</p>
-                  </div>
-
-                  <div className="feature-item">
-                    <div className="feature-icon">⛓️</div>
-                    <h4>Blockchain Secure</h4>
-                    <p>Immutable records prevent tampering and provide verifiable proof of identity.</p>
-                  </div>
-
-                  <div className="feature-item">
-                    <div className="feature-icon">⚡</div>
-                    <h4>Fast Verification</h4>
-                    <p>Complete identity verification in under 30 seconds with instant results.</p>
-                  </div>
+                  <p>Successful verification results are recorded on Ethereum.</p>
                 </div>
               </div>
 
@@ -464,7 +431,8 @@ export default function App() {
                   value={formData.documentType}
                   onChange={(e) => handleFormChange('documentType', e.target.value)}
                 >
-                  <option>National ID</option>
+                  <option>Aadhaar</option>
+                  <option>PAN</option>
                   <option>Passport</option>
                   <option>Driver License</option>
                   <option>Other ID</option>
@@ -499,7 +467,7 @@ export default function App() {
                     className="file-input"
                   />
                   <span className="file-input-text">
-                    {idFile ? `✓ ${idFile.name}` : '📄 Click to upload'}
+                    {idFile ? `Selected: ${idFile.name}` : 'Click to upload'}
                   </span>
                 </label>
               </div>
@@ -515,7 +483,7 @@ export default function App() {
                     className="file-input"
                   />
                   <span className="file-input-text">
-                    {selfieFile ? `✓ ${selfieFile.name}` : '📷 Click to upload'}
+                    {selfieFile ? `Selected: ${selfieFile.name}` : 'Click to upload'}
                   </span>
                 </label>
               </div>
@@ -539,14 +507,10 @@ export default function App() {
             <div className="verifying-content">
               <h2>Verifying Your Identity</h2>
               <p>Please wait while we process your verification</p>
-
-              {/* Animated verification ring */}
               <div className="verification-ring"></div>
-
               <div className="verification-status">
                 <p>{verificationProgress}</p>
               </div>
-
               <div className="progress-indicators">
                 <div className="indicator">
                   <div className="indicator-dot"></div>
@@ -596,9 +560,19 @@ export default function App() {
         {step === 'error' && (
           <div className="step-container error-step">
             <div className="error-content">
-              <div className="error-icon">❌</div>
+              <div className="error-icon">X</div>
               <h2>Verification Failed</h2>
               <p className="error-details">{errorMessage}</p>
+              {verificationData?.ocrPhase?.identity_match?.mismatchReasons?.length > 0 && (
+                <ul className="fraud-alerts">
+                  {verificationData.ocrPhase.identity_match.mismatchReasons.map((reason, index) => (
+                    <li key={index}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+              {verificationData?.facePhase?.match_distance != null && (
+                <p className="error-details">Biometric distance: {verificationData.facePhase.match_distance}</p>
+              )}
               <button className="btn-primary" onClick={handleRestart}>
                 Try Again
               </button>
@@ -607,7 +581,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Footer */}
       <footer className="app-footer">
         <p>Secure, Private, and Reliable Identity Verification using Blockchain and AI</p>
       </footer>
